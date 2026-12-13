@@ -13,6 +13,11 @@
 #include <utils/byte_utils.hpp>
 #include <gui/qoi_decoder.hpp>
 
+#if PRINTER_IS_PRUSA_MK4()
+    #include <algorithm>
+    #include <common/printer_model.hpp>
+#endif
+
 #if HAS_ST7789_DISPLAY()
     #include "st7789v.hpp"
 /*****************************************************************************/
@@ -214,6 +219,79 @@ GlyphPalette::GlyphPalette(Color clr_bg, Color clr_fg) {
     }
 }
 
+#if PRINTER_IS_PRUSA_MK4()
+static bool han_font_enabled = false;
+static constexpr int han_cell_size = 16;
+using HanBitmap = std::array<uint8_t, han_cell_size * han_cell_size / 2>;
+
+// Dense ranges stored in this order by src/resources/fonts/generate_han.py.
+static constexpr std::array han_ranges {
+    std::array<unichar, 2> { 0x3000, 0x303f },
+    std::array<unichar, 2> { 0x3400, 0x4dbf },
+    std::array<unichar, 2> { 0x4e00, 0x9fff },
+    std::array<unichar, 2> { 0xff01, 0xff60 },
+};
+
+static bool read_han_bitmap(unichar character, HanBitmap &bitmap) {
+    off_t offset = 0;
+    for (const auto &[first, last] : han_ranges) {
+        if (character >= first && character <= last) {
+            static int fd = -1;
+            if (fd == -1) {
+                fd = ::open("/system/res/han-16-a4.bin", O_RDONLY);
+            }
+            offset += (character - first) * bitmap.size();
+            return fd != -1
+                && ::lseek(fd, offset, SEEK_SET) == offset
+                && ::read(fd, bitmap.data(), bitmap.size()) == static_cast<ssize_t>(bitmap.size())
+                && (character == 0x3000 || std::ranges::any_of(bitmap, [](uint8_t byte) { return byte != 0; }));
+        }
+        offset += (last - first + 1) * bitmap.size();
+    }
+    return false;
+}
+
+static uint8_t han_alpha_at(const uint8_t *row, int x) {
+    const auto packed = row[x / 2];
+    return x % 2 == 0 ? packed >> 4 : packed & 0xf;
+}
+
+static uint8_t han_pixel_opacity(const uint8_t *row, int x, int width) {
+    if (width == han_cell_size) {
+        return han_alpha_at(row, x);
+    }
+    // Average the source pixels covered by this destination pixel. This retains
+    // thin strokes for callers that draw fixed-width cells.
+    const int left = x * han_cell_size;
+    const int right = left + han_cell_size;
+    int coverage = 0;
+    for (int source = left / width; source * width < right; ++source) {
+        const int overlap = std::min(right, (source + 1) * width) - std::max(left, source * width);
+        coverage += han_alpha_at(row, source) * overlap;
+    }
+    return (coverage + han_cell_size / 2) / han_cell_size;
+}
+#endif
+
+bool has_wide_glyphs([[maybe_unused]] const font_t *font) {
+#if PRINTER_IS_PRUSA_MK4()
+    return han_font_enabled && font->w < han_cell_size && font->h >= han_cell_size;
+#else
+    return false;
+#endif
+}
+
+uint16_t glyph_width([[maybe_unused]] unichar c, const font_t *font) {
+#if PRINTER_IS_PRUSA_MK4()
+    if (c >= han_ranges.front().front() && has_wide_glyphs(font)
+        && std::ranges::any_of(han_ranges, [c](const auto &range) { return c >= range[0] && c <= range[1]; })
+        && !font->contains(c)) {
+        return han_cell_size;
+    }
+#endif
+    return font->w;
+}
+
 /// Draws a single character according to selected font
 /// \param clr_bg background color
 /// \param clr_fg font/foreground color
@@ -222,13 +300,49 @@ void draw_char(point_ui16_t pt, unichar c, const font_t *pf, Color clr_bg, Color
     draw_from_buffer(pt, pf->w, pf->h);
 }
 
-void store_char_in_buffer(uint16_t char_cnt, uint16_t curr_char_idx, unichar c, const font_t *pf, const GlyphPalette &palette) {
+static void store_text_glyph(uint16_t row_width, uint16_t x_offset, uint16_t char_w, unichar c, const font_t *pf, const GlyphPalette &palette) {
     [[maybe_unused]] StoreCharInBufferMeasure measure { pf };
 
+    const uint16_t char_h = pf->h; // char height
     BorrowBuffer buffer;
-    const size_t glyph_row_size = pf->w * BuffNATIVE_PIXEL_SIZE;
-    store_glyph<BuffNATIVE_PIXEL_SIZE>(buffer.buffer + curr_char_idx * glyph_row_size, char_cnt * glyph_row_size,
-        pf->character_bitmap(c), pf->w, pf->h, palette.native);
+
+    uint32_t buffer_offset = x_offset * BuffNATIVE_PIXEL_SIZE;
+    uint32_t buffer_row_increment = (row_width - char_w) * BuffNATIVE_PIXEL_SIZE;
+#if PRINTER_IS_PRUSA_MK4()
+    HanBitmap han_bitmap;
+    if (glyph_width(c, pf) == han_cell_size && read_han_bitmap(c, han_bitmap)) {
+        const int top = (char_h - han_cell_size) / 2;
+        for (int y = 0; y < char_h; ++y) {
+            const int row_index = y - top;
+            const auto *row = row_index >= 0 && row_index < han_cell_size
+                ? han_bitmap.data() + (han_cell_size / 2) * row_index
+                : nullptr;
+            for (int x = 0; x < char_w; ++x) {
+                store_pixel<BuffNATIVE_PIXEL_SIZE>(buffer.buffer + buffer_offset, palette.native[row ? han_pixel_opacity(row, x, char_w) : 0]);
+                buffer_offset += BuffNATIVE_PIXEL_SIZE;
+            }
+            buffer_offset += buffer_row_increment;
+        }
+        return;
+    }
+#endif
+
+    store_glyph<BuffNATIVE_PIXEL_SIZE>(buffer.buffer + buffer_offset, row_width * BuffNATIVE_PIXEL_SIZE,
+        pf->character_bitmap(c), pf->w, char_h, palette.native);
+    for (uint16_t y = 0; y < char_h; ++y) {
+        for (uint16_t x = pf->w; x < char_w; ++x) {
+            store_pixel<BuffNATIVE_PIXEL_SIZE>(buffer.buffer + (y * row_width + x_offset + x) * BuffNATIVE_PIXEL_SIZE,
+                palette.native[0]);
+        }
+    }
+}
+
+void store_char_in_buffer(uint16_t char_cnt, uint16_t curr_char_idx, unichar c, const font_t *pf, const GlyphPalette &palette) {
+    store_text_glyph(char_cnt * pf->w, curr_char_idx * pf->w, pf->w, c, pf, palette);
+}
+
+void store_glyph_in_buffer(uint16_t row_width, uint16_t x, unichar c, const font_t *font, const GlyphPalette &palette) {
+    store_text_glyph(row_width, x, glyph_width(c, font), c, font, palette);
 }
 
 /// Draws a rectangle boundary of defined color
@@ -445,6 +559,9 @@ static int resource_fd = -1;
 
 void enable_resource_file() {
     enabled = true;
+#if PRINTER_IS_PRUSA_MK4()
+    han_font_enabled = PrinterModelInfo::current().model == PrinterModel::mk4s;
+#endif
 }
 
 class ResourceFileReader final : public AbstractByteReader {

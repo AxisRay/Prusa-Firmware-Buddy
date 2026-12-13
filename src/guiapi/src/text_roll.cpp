@@ -37,7 +37,7 @@ invalidate_t txtroll_t::Tick() {
         draw_progress = 0;
         px_cd = 0;
         count = hidden_char_cnt;
-        phase = hidden_char_cnt == 0 ? phase_t::idle : phase_t::wait_before_roll;
+        phase = hidden_char_cnt == 0 && wide_scroll_limit == 0 ? phase_t::idle : phase_t::wait_before_roll;
         ret = invalidate_t::yes;
         phase_progress = (wait_before_roll_ms + base_tick_ms - 1) / base_tick_ms;
         break;
@@ -49,6 +49,11 @@ invalidate_t txtroll_t::Tick() {
         }
         break;
     case phase_t::go:
+        if (draw_progress < wide_scroll_limit) {
+            ++draw_progress;
+            ret = invalidate_t::yes;
+            break;
+        }
         if (count > 0 || px_cd > 0) {
             if (px_cd == 0) {
                 px_cd = font_w;
@@ -75,15 +80,41 @@ invalidate_t txtroll_t::Tick() {
 }
 
 void txtroll_t::Init(const Rect16 &rect, const string_view_utf8 &text, Font font, padding_ui8_t padding) {
-    hidden_char_cnt = meas(rect, text, font, padding);
-    font_w = resource_font(font)->w;
+    const auto *pf = resource_font(font);
+    StringReaderUtf8 reader(text);
+    const auto wide_width = measure_wide_text_line(reader, pf);
+    Rect16 content = rect;
+    content.CutPadding(padding);
+    wide_scroll_limit = wide_width > content.Width() && content.Width() > 0 ? wide_width - content.Width() : 0;
+    hidden_char_cnt = wide_width ? 0 : meas(rect, text, font, padding);
+    font_w = pf->w;
+    draw_progress = 0;
+    px_cd = 0;
     phase = phase_t::init_roll;
 }
 
 void txtroll_t::render_text(const Rect16 &rect, const string_view_utf8 &text, Font font, Color clr_back, Color clr_text, padding_ui8_t padding, Align_t alignment) const {
-    const Rect16 text_rect = Rect16(rect.Left() + px_cd, rect.Top(), rect.Width() - px_cd, rect.Height());
-    render_text_align(text_rect, StringReaderUtf8(text).skip(draw_progress), font, clr_back, clr_text, padding, text_flags(alignment, is_multiline::no, check_overflow::no), true);
-    display::fill_rect(Rect16(rect.Left(), rect.Top(), px_cd, rect.Height()), clr_back);
+    StringReaderUtf8 reader(text);
+    int leading_gap = px_cd;
+    if (wide_scroll_limit) {
+        const auto *pf = resource_font(font);
+        int offset = draw_progress;
+        while (offset > 0) {
+            const auto c = reader.getUtf8Char();
+            if (c == '\0' || c == '\n') {
+                break;
+            }
+            offset -= display::glyph_width(c, pf);
+        }
+        // Hide a glyph when its left edge has passed the viewport, as for fixed-width text.
+        leading_gap = -std::min(offset, 0);
+    } else {
+        reader.skip(draw_progress);
+    }
+    leading_gap = std::min<int>(leading_gap, rect.Width());
+    const Rect16 text_rect(rect.Left() + leading_gap, rect.Top(), rect.Width() - leading_gap, rect.Height());
+    render_text_align(text_rect, reader, font, clr_back, clr_text, padding, text_flags(alignment, is_multiline::no, check_overflow::no), true);
+    display::fill_rect(Rect16(rect.Left(), rect.Top(), leading_gap, rect.Height()), clr_back);
 }
 
 uint16_t txtroll_t::meas(Rect16 rc, const string_view_utf8 &text, Font font, padding_ui8_t padding) {

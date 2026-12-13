@@ -42,9 +42,32 @@ void fill_between_rectangles(const Rect16 *r_out, const Rect16 *r_in, Color colo
     display::fill_rect(rc_r, color);
 }
 
+uint16_t measure_wide_text_line(StringReaderUtf8 &reader, const font_t *font) {
+    if (!display::has_wide_glyphs(font)) {
+        return 0;
+    }
+    auto scan = reader.copy();
+    uint32_t width = 0;
+    bool wide = false;
+    while (const unichar c = scan.getUtf8Char()) {
+        if (c == '\n') {
+            break;
+        }
+        const auto glyph_width = display::glyph_width(c, font);
+        width += glyph_width;
+        wide |= glyph_width != font->w;
+    }
+    return wide ? std::min<uint32_t>(width, UINT16_MAX) : 0;
+}
+
 size_ui16_t calculate_text_size(const string_view_utf8 &str, const Font font, is_multiline multiline) {
     const auto *pf = resource_font(font);
     StringReaderUtf8 reader(str);
+    if (multiline == is_multiline::no) {
+        if (const auto width = measure_wide_text_line(reader, pf)) {
+            return size_ui16_t(width, pf->h);
+        }
+    }
     const auto layout = RectTextLayout(reader, 255, 255, multiline);
     debug_assert(!layout.has_text_overflown());
     return size_ui16_t(layout.get_width_in_chars() * pf->w, layout.get_height_in_chars() * pf->h);
@@ -74,6 +97,64 @@ void render_line(StringReaderUtf8 &reader, uint8_t chars_to_print, Rect16 rc, co
     }
 }
 
+struct TextLineExtent {
+    uint16_t width = 0;
+    uint16_t characters = 0;
+};
+
+static TextLineExtent fit_wide_line(StringReaderUtf8 &reader, const font_t *font, uint16_t available_width) {
+    auto scan = reader.copy();
+    TextLineExtent extent;
+    while (const unichar c = scan.getUtf8Char()) {
+        if (c == '\n') {
+            break;
+        }
+        const auto width = display::glyph_width(c, font);
+        if (extent.width + width > available_width) {
+            break;
+        }
+        extent.width += width;
+        ++extent.characters;
+    }
+    return extent;
+}
+
+static void render_wide_line(StringReaderUtf8 &reader, Rect16 rc, Rect16 content, const font_t *font, Color bg, Color fg, text_flags flags, bool fill_rect, uint16_t full_width) {
+    debug_assert(flags.overflow == check_overflow::no || (full_width <= content.Width() && font->h <= content.Height()));
+    const auto line = fit_wide_line(reader, font, content.Width());
+    if (line.width == 0 || font->h > content.Height()) {
+        if (fill_rect) {
+            display::fill_rect(rc, bg);
+        }
+        return;
+    }
+
+    Rect16 text_rect(0, 0, line.width, font->h);
+    text_rect.Align(content, flags.align);
+    if (fill_rect) {
+        fill_between_rectangles(&rc, &text_rect, bg);
+    }
+
+    point_ui16_t pt(text_rect.Left(), text_rect.Top());
+    const display::GlyphPalette palette(bg, fg);
+    const uint16_t max_batch_width = display::buffer_pixel_size() / font->h;
+    for (uint16_t remaining = line.width; remaining > 0;) {
+        const auto batch = fit_wide_line(reader, font, std::min(remaining, max_batch_width));
+        if (batch.width == 0) {
+            bsod("Display buffer too small");
+        }
+        uint16_t x = 0;
+        for (uint16_t i = 0; i < batch.characters; ++i) {
+            const unichar c = reader.getUtf8Char();
+            display::store_glyph_in_buffer(batch.width, x, c, font, palette);
+            x += display::glyph_width(c, font);
+        }
+        display::draw_from_buffer(pt, batch.width, font->h);
+        pt.x += batch.width;
+        remaining -= batch.width;
+    }
+}
+
 void render_text_align(Rect16 rc, const string_view_utf8 &text, const Font f, Color clr_bg, Color clr_fg, padding_ui8_t padding, text_flags flags, bool fill_rect) {
     StringReaderUtf8 reader(text);
     render_text_align(rc, reader, f, clr_bg, clr_fg, padding, flags, fill_rect);
@@ -83,6 +164,13 @@ void render_text_align(Rect16 rc, StringReaderUtf8 &reader, const Font f, Color 
     const font_t *font = resource_font(f);
     Rect16 rc_pad = rc;
     rc_pad.CutPadding(padding);
+
+    if (flags.multiline == is_multiline::no) {
+        if (const auto width = measure_wide_text_line(reader, font)) {
+            render_wide_line(reader, rc, rc_pad, font, clr_bg, clr_fg, flags, fill_rect, width);
+            return;
+        }
+    }
 
     auto reader_copy = reader.copy();
     const RectTextLayout layout = RectTextLayout(reader_copy, rc_pad.Width() / font->w, rc_pad.Height() / font->h, flags.multiline);

@@ -56,6 +56,9 @@ struct GlyphPalette {
 };
 
 uint32_t buffer_pixel_size();
+bool has_wide_glyphs(const font_t *font);
+uint16_t glyph_width(unichar c, const font_t *font);
+void store_glyph_in_buffer(uint16_t row_width, uint16_t x, unichar c, const font_t *font, const GlyphPalette &palette);
 void store_char_in_buffer(uint16_t char_cnt, uint16_t curr_char_idx, unichar c, const font_t *pf, const GlyphPalette &palette);
 void draw_from_buffer(point_ui16_t pt, uint16_t w, uint16_t h);
 

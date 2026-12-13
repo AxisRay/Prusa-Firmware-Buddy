@@ -25,6 +25,7 @@ class txtroll_t {
     uint16_t draw_progress;
     uint16_t hidden_char_cnt;
     uint16_t count;
+    uint16_t wide_scroll_limit = 0;
     phase_t phase;
     uint8_t px_cd;
     uint8_t font_w;

@@ -21,6 +21,9 @@
  */
 size_ui16_t calculate_text_size(const string_view_utf8 &str, const Font font, is_multiline multiline);
 
+/// Full width of a single line, if it contains a wide glyph.
+uint16_t measure_wide_text_line(StringReaderUtf8 &reader, const font_t *font);
+
 /**
  * @brief Renders multiline / singleline text on the display
  * @param rc                Specified rectangle

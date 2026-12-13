@@ -131,6 +131,12 @@ endif()
 # Quite OK images
 add_resource("${qoi_data_file}" "/qoi.data")
 
+# MK4S shares the MK4 firmware build.
+if(PRINTER STREQUAL "MK4")
+  add_resource("fonts/han-16-a4.bin" "/han-16-a4.bin")
+  add_resource("fonts/OFL.txt" "/han-font-license.txt")
+endif()
+
 #
 # Bootloader Resources Image
 #
